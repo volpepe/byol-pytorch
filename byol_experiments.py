@@ -1,9 +1,11 @@
 import math
+import os
 from glob import glob
 
 import cv2
 import numpy as np
 import torch
+import torch.multiprocessing as mp
 import torchvision.transforms.v2 as T
 from PIL import Image
 from torch.nn import Sequential
@@ -14,6 +16,12 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision import models
 
 from byol_pytorch import BYOLTrainer
+
+# Set multiprocessing start method to 'spawn' to enable CUDA with multiprocessing
+try:
+    mp.set_start_method('spawn', force=True)
+except RuntimeError:
+    pass  # Already set
 
 
 class BYOLLRScheduler(LRScheduler):
@@ -46,7 +54,7 @@ class BYOLLRScheduler(LRScheduler):
                 self.cosine_lr_scheduler.base_lrs = lrs
             if self.last_epoch >= self.warmup_steps:
                 self.cosine_lr_scheduler.step()
-                lrs = self.cosine_lr_scheduler.get_lr()
+                lrs = self.cosine_lr_scheduler.get_last_lr()
         return lrs
 
 
@@ -89,20 +97,66 @@ evaluation_transforms = T.Compose([
     T.CenterCrop((224, 224))
 ])
 
+to_tensor_transform = T.Compose([
+    T.ToImage(),
+    T.ToDtype(torch.uint8),
+])
+
+def get_to_net_transforms(net_dtype):
+    to_net_transforms = T.Compose([
+        T.ToDtype(net_dtype, scale=True),
+        T.Normalize(
+            mean = [0.485, 0.456, 0.406],
+            std  = [0.229, 0.224, 0.225]
+        )
+    ])
+    return to_net_transforms
 
 class DummyDataset(Dataset):
-    def __init__(self, folder):
+    def __init__(self, folder, interm_transform_1, interm_transform_2, 
+                 dtype=torch.float32, device='cpu'):
         super().__init__()
-        self.image_paths = glob(f'{folder}/*.jpg')
-        self.to_tensor = T.Compose([
-            T.ToImage(),
-            T.ToDtype(torch.uint8)
-        ])
+        self.image_paths = glob(os.path.join(folder, f'frame_overhead_*_c*.jpg'))  # Crops
+        self.to_tensor_transform = to_tensor_transform
+        self.interm_transform = interm_transform_1
+        self.interm_transform_2 = interm_transform_2
+        self.dtype = dtype
+        self.device = device
+        self.to_net_transforms = None
+        self.full_transform_1 = None
+        self.full_transform_2 = None
+        self._worker_id = None
+    
+    def _init_transforms(self):
+        """Lazy initialization of GPU transforms for each worker process."""
+        current_worker = torch.utils.data.get_worker_info()
+        worker_id = current_worker.id if current_worker is not None else None
+        # Only initialize once per worker
+        if self._worker_id != worker_id:
+            self._worker_id = worker_id
+            self.to_net_transforms = get_to_net_transforms(self.dtype)
+            self.full_transform_1 = T.Compose([
+                self.interm_transform,
+                self.to_net_transforms
+            ]).to(self.device)
+            self.full_transform_2 = T.Compose([
+                self.interm_transform_2,
+                self.to_net_transforms
+            ]).to(self.device)
+    
     def __len__(self):
         return len(self.image_paths)
+    
     def __getitem__(self, idx):
+        # Lazy-initialize transforms on first access in each worker
+        if self.full_transform_1 is None:
+            self._init_transforms()
         img = Image.open(self.image_paths[idx])
-        return self.to_tensor(img)
+        img = self.to_tensor_transform(img)
+        img = img.to(self.device)
+        img_1, img_2 = self.full_transform_1(img), \
+                       self.full_transform_2(img)
+        return (img_1, img_2)
 
 ### TESTS ###
 
@@ -121,9 +175,8 @@ def test_lr_scheduler():
         scheduler.step()
         print(f'Step {i}: LR = {scheduler.get_last_lr()}')
 
-
 def test_augmentations():
-    dataset = DummyDataset('/mnt/e/MaxiDataCollection/213136a/7/2025/11/10/frames/485')
+    dataset = DummyDataset('/mnt/e/EsselungaDataCollection/fake/2/2026/1/21/frames/9719')
     batch_size = 256
     dataset_size = len(dataset)
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -144,6 +197,13 @@ def test_augmentations():
     )
     # Put on device
     model = model.to(device)
+    # Try to compile
+    try:
+        model.compile()
+        print('Model compiled successfully')
+    except Exception as e:
+        print(f'Model compilation failed, running without compilation: {e}')
+
     # Perform transforms on device
     transf_1 = augmentation_transforms_1.to(device)
     transf_2 = augmentation_transforms_2.to(device)
@@ -184,7 +244,7 @@ def test_ema_beta_scheduler():
 
 if __name__ == '__main__':
 
-    batch_size = 256
+    batch_size = 128
     warmup_epochs = 10
     total_epochs = 100
 
@@ -205,36 +265,26 @@ if __name__ == '__main__':
         model.avgpool,
         torch.nn.Flatten(start_dim=1)
     )
-
     # Put all to device and cast to dtype
     model = model.to(device=device, dtype=dtype)
+    # Try to compile the model
+    try:
+        model.compile()
+        print('Model compiled successfully')
+    except Exception as e:
+        print(f'Model compilation failed, running without compilation: {e}')
 
-    train_dataset = DummyDataset('/mnt/e/MaxiDataCollection/213136a/7/2025/11/10/frames/485')
-    eval_dataset = DummyDataset('/mnt/e/MaxiDataCollection/213136a/7/2025/11/10/frames/486')
-
+    train_dataset = DummyDataset('/mnt/e/EsselungaDataCollection/fake/2/2026/1/21/frames/9719',
+                                 interm_transform_1=augmentation_transforms_1,
+                                 interm_transform_2=augmentation_transforms_2,
+                                 dtype=dtype,
+                                 device=device)
     train_dataset_size = len(train_dataset)
-
-    # Add training transform to be applied after augmentations
-    net_transforms = T.Compose([
-        T.ToDtype(dtype, scale=True),
-        T.Normalize(
-            mean = [0.485, 0.456, 0.406],
-            std  = [0.229, 0.224, 0.225]
-        )
-    ])
-
-    augment_train_1 = T.Compose([
-        augmentation_transforms_1.to(device),
-        net_transforms.to(device)
-    ])
-    augment_train_2 = T.Compose([
-        augmentation_transforms_2.to(device),
-        net_transforms.to(device)
-    ])
-    eval_transform = T.Compose([
-        evaluation_transforms.to(device),
-        net_transforms.to(device)
-    ])
+    # eval_dataset = DummyDataset('/mnt/e/EsselungaDataCollection/fake/2/2026/1/21/frames/9531',
+    #                             interm_transform_1=evaluation_transforms,
+    #                             interm_transform_2=evaluation_transforms,
+    #                             dtype=dtype,
+    #                             device=device)
 
     # # Lars seems very complex, for now let's use Adam and see if it works
     trainer = BYOLTrainer(
@@ -261,18 +311,13 @@ if __name__ == '__main__':
         },
         byol_kwargs = {
             'total_train_steps': total_epochs * train_dataset_size // batch_size,
-            'augment_fn': augment_train_1, 
-            'augment_fn2': augment_train_2, 
             'base_moving_average_decay': 0.9995, 
             # Note: 0.996 works well with batch size 4095, but we work with smaller batches
         },
         dataloader_kwargs = {
             'num_workers': 4,
-            'persistent_workers': True,
-            'prefetch_factor': 2
-        },
-        eval_dataset = eval_dataset,
-        eval_transform = eval_transform
+            'persistent_workers': True
+        }
     )
 
     trainer()

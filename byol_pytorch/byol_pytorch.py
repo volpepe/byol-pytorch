@@ -192,36 +192,12 @@ class BYOL(nn.Module):
         projection_size = 256,
         projection_hidden_size = 4096,
         dtype = torch.float32,
-        augment_fn = None,
-        augment_fn2 = None,
         base_moving_average_decay = 0.99,
         use_momentum = True,
         sync_batchnorm = None,
     ):
         super().__init__()
         self.net = net
-
-        # default SimCLR augmentation
-
-        DEFAULT_AUG = torch.nn.Sequential(
-            RandomApply(
-                T.ColorJitter(0.8, 0.8, 0.8, 0.2),
-                p = 0.3
-            ),
-            T.RandomGrayscale(p=0.2),
-            T.RandomHorizontalFlip(),
-            RandomApply(
-                T.GaussianBlur((3, 3), (1.0, 2.0)),
-                p = 0.2
-            ),
-            T.RandomResizedCrop((image_size, image_size)),
-            T.Normalize(
-                mean = [0.485, 0.456, 0.406],
-                std = [0.229, 0.224, 0.225]),
-        )
-
-        self.augment1 = default(augment_fn, DEFAULT_AUG)
-        self.augment2 = default(augment_fn2, self.augment1)
 
         self.online_encoder = NetWrapper(
             net,
@@ -231,7 +207,6 @@ class BYOL(nn.Module):
             use_simsiam_mlp = not use_momentum,
             sync_batchnorm = sync_batchnorm
         )
-
         self.use_momentum = use_momentum
         self.target_encoder = None
         self.target_ema_updater = EMA(base_moving_average_decay, total_train_steps)
@@ -243,13 +218,13 @@ class BYOL(nn.Module):
 
         # get device of network and make wrapper same device
         device = get_module_device(net)
+        self.device = device
         self.to(device)
 
         # send a mock image tensor to instantiate singleton parameters
-        random_input = torch.randn(2, 3, image_size, image_size, device=device)
+        random_input = torch.randn(2, 3, image_size, image_size, device=device, dtype=dtype)
         random_input = torch.clamp(random_input, 0, 1) * 255
-        random_input = random_input.to(torch.uint8)
-        self.forward(random_input)
+        self.forward(random_input.chunk(2))
 
     @singleton('target_encoder')
     def _get_target_encoder(self):
@@ -272,12 +247,14 @@ class BYOL(nn.Module):
         return_embedding = False,
         return_projection = True
     ):
-        assert not (self.training and x.shape[0] == 1), 'you must have greater than 1 sample when training, due to the batchnorm in the projection layer'
+        # assert not (self.training and x.shape[0] == 1), 'you must have greater than 1 sample when training, due to the batchnorm in the projection layer'
 
-        if return_embedding:
-            return self.online_encoder(x, return_projection = return_projection)
+        # if return_embedding:
+        #     return self.online_encoder(x, return_projection = return_projection)
 
-        image_one, image_two = self.augment1(x), self.augment2(x)
+        image_one, image_two = x    # assumes input is a tuple of two batches of augmented images
+        image_one = image_one.to(self.device)
+        image_two = image_two.to(self.device)
 
         # Concatenate images along batch dimension
         images = torch.cat((image_one, image_two), dim = 0)
