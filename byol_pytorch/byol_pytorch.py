@@ -1,4 +1,5 @@
 import copy
+import math
 import random
 from functools import wraps
 
@@ -7,7 +8,7 @@ from torch import nn
 import torch.nn.functional as F
 import torch.distributed as dist
 
-from torchvision import transforms as T
+from torchvision.transforms import v2 as T
 
 # helper functions
 
@@ -64,19 +65,26 @@ class RandomApply(nn.Module):
 # exponential moving average
 
 class EMA():
-    def __init__(self, beta):
+    def __init__(self, base_beta, total_train_steps):
         super().__init__()
-        self.beta = beta
+        self.base_beta = base_beta
+        self.total_train_steps = total_train_steps
 
-    def update_average(self, old, new):
+    def get_current_beta(self, train_step):
+        return 1 - (1 - self.base_beta) * \
+            (math.cos(math.pi * train_step / self.total_train_steps) + 1) / 2
+
+    def update_average(self, old, new, train_step):
         if old is None:
             return new
-        return old * self.beta + (1 - self.beta) * new
+        current_beta = self.get_current_beta(train_step)
+        return old * current_beta + (1 - current_beta) * new
 
-def update_moving_average(ema_updater, ma_model, current_model):
+def update_moving_average(ema_updater, ma_model, current_model, train_step):
+    print(f'updating moving average with train step {train_step} and beta {ema_updater.get_current_beta(train_step):.4f}')
     for current_params, ma_params in zip(current_model.parameters(), ma_model.parameters()):
         old_weight, up_weight = ma_params.data, current_params.data
-        ma_params.data = ema_updater.update_average(old_weight, up_weight)
+        ma_params.data = ema_updater.update_average(old_weight, up_weight, train_step)
 
 # MLP class for projector and predictor
 
@@ -105,7 +113,8 @@ def SimSiamMLP(dim, projection_size, hidden_size=4096, sync_batchnorm=None):
 # and pipe it into the projecter and predictor nets
 
 class NetWrapper(nn.Module):
-    def __init__(self, net, projection_size, projection_hidden_size, layer = -2, use_simsiam_mlp = False, sync_batchnorm = None):
+    def __init__(self, net, projection_size, projection_hidden_size, 
+                 layer = -2, use_simsiam_mlp = False, sync_batchnorm = None):
         super().__init__()
         self.net = net
         self.layer = layer
@@ -178,14 +187,16 @@ class BYOL(nn.Module):
         self,
         net,
         image_size,
-        hidden_layer = -2,
+        total_train_steps,
+        hidden_layer : str | int = -2,
         projection_size = 256,
         projection_hidden_size = 4096,
+        dtype = torch.float32,
         augment_fn = None,
         augment_fn2 = None,
-        moving_average_decay = 0.99,
+        base_moving_average_decay = 0.99,
         use_momentum = True,
-        sync_batchnorm = None
+        sync_batchnorm = None,
     ):
         super().__init__()
         self.net = net
@@ -205,8 +216,8 @@ class BYOL(nn.Module):
             ),
             T.RandomResizedCrop((image_size, image_size)),
             T.Normalize(
-                mean=torch.tensor([0.485, 0.456, 0.406]),
-                std=torch.tensor([0.229, 0.224, 0.225])),
+                mean = [0.485, 0.456, 0.406],
+                std = [0.229, 0.224, 0.225]),
         )
 
         self.augment1 = default(augment_fn, DEFAULT_AUG)
@@ -223,16 +234,22 @@ class BYOL(nn.Module):
 
         self.use_momentum = use_momentum
         self.target_encoder = None
-        self.target_ema_updater = EMA(moving_average_decay)
+        self.target_ema_updater = EMA(base_moving_average_decay, total_train_steps)
 
         self.online_predictor = MLP(projection_size, projection_size, projection_hidden_size)
+
+        self.online_encoder = self.online_encoder.to(dtype)
+        self.online_predictor = self.online_predictor.to(dtype)
 
         # get device of network and make wrapper same device
         device = get_module_device(net)
         self.to(device)
 
         # send a mock image tensor to instantiate singleton parameters
-        self.forward(torch.randn(2, 3, image_size, image_size, device=device))
+        random_input = torch.randn(2, 3, image_size, image_size, device=device)
+        random_input = torch.clamp(random_input, 0, 1) * 255
+        random_input = random_input.to(torch.uint8)
+        self.forward(random_input)
 
     @singleton('target_encoder')
     def _get_target_encoder(self):
@@ -244,10 +261,10 @@ class BYOL(nn.Module):
         del self.target_encoder
         self.target_encoder = None
 
-    def update_moving_average(self):
+    def update_moving_average(self, train_step):
         assert self.use_momentum, 'you do not need to update the moving average, since you have turned off momentum for the target encoder'
         assert self.target_encoder is not None, 'target encoder has not been created yet'
-        update_moving_average(self.target_ema_updater, self.target_encoder, self.online_encoder)
+        update_moving_average(self.target_ema_updater, self.target_encoder, self.online_encoder, train_step)
 
     def forward(
         self,
@@ -262,6 +279,7 @@ class BYOL(nn.Module):
 
         image_one, image_two = self.augment1(x), self.augment2(x)
 
+        # Concatenate images along batch dimension
         images = torch.cat((image_one, image_two), dim = 0)
 
         online_projections, _ = self.online_encoder(images)
@@ -269,6 +287,7 @@ class BYOL(nn.Module):
 
         online_pred_one, online_pred_two = online_predictions.chunk(2, dim = 0)
 
+        # Target encoder step: stop gradient!
         with torch.no_grad():
             target_encoder = self._get_target_encoder() if self.use_momentum else self.online_encoder
 
@@ -277,6 +296,7 @@ class BYOL(nn.Module):
 
             target_proj_one, target_proj_two = target_projections.chunk(2, dim = 0)
 
+        # Loss gradient is only propagated to online_preds, not target projections
         loss_one = loss_fn(online_pred_one, target_proj_two.detach())
         loss_two = loss_fn(online_pred_two, target_proj_one.detach())
 
